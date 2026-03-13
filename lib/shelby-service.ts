@@ -1,5 +1,5 @@
 import { ShelbyNodeClient } from '@shelby-protocol/sdk/node';
-import { Network, Account, Ed25519Account, Ed25519PrivateKey } from '@aptos-labs/ts-sdk';
+import { Network, Account, Ed25519PrivateKey } from '@aptos-labs/ts-sdk';
 
 export interface MemoryEntry {
   agent_id: string;
@@ -21,7 +21,7 @@ export interface StoreResult {
 
 class ShelbyMemoryService {
   private client: ShelbyNodeClient;
-  private account: Ed25519Account | ReturnType<typeof Account.generate>;
+  private account: any;
   private isConfigured: boolean = false;
 
   constructor() {
@@ -36,20 +36,42 @@ class ShelbyMemoryService {
 
     // Set up account
     if (privateKey) {
-      // Use existing account
-      this.account = new Ed25519Account({
-        privateKey: new Ed25519PrivateKey(privateKey),
-      });
-      this.isConfigured = true;
+      try {
+        const pk = new Ed25519PrivateKey(privateKey);
+        this.account = Account.fromPrivateKey({ privateKey: pk });
+        this.isConfigured = true;
+        console.log(
+          "✅ Loaded Aptos account:",
+          this.account.accountAddress.toString()
+        );
+      } catch (e1: any) {
+        console.error("❌ Failed to load private key:", e1.message);
+        try {
+          const rawHex = privateKey.replace("ed25519-priv-", "");
+          const pk2 = new Ed25519PrivateKey(rawHex);
+          this.account = Account.fromPrivateKey({ privateKey: pk2 });
+          this.isConfigured = true;
+          console.log(
+            "✅ Loaded Aptos account (raw hex):",
+            this.account.accountAddress.toString()
+          );
+        } catch (e2: any) {
+          console.error("❌ Failed to load private key (raw hex):", e2.message);
+          this.account = Account.generate();
+          console.warn(
+            "⚠️  Falling back to generated account:",
+            this.account.accountAddress.toString()
+          );
+        }
+      }
     } else {
-      // Generate a new account for demo/testing
       this.account = Account.generate();
       console.warn(
         "⚠️  No APTOS_PRIVATE_KEY found. Generated a new account:",
         this.account.accountAddress.toString(),
         "\n   Fund it with APT and ShelbyUSD to enable real uploads."
       );
-      this.isConfigured = !!apiKey; // Partially configured if API key exists
+      this.isConfigured = !!apiKey;
     }
   }
 
@@ -59,7 +81,6 @@ class ShelbyMemoryService {
 
   /**
    * Stores a JSON interaction as a named blob in Shelby.
-   * Blob naming convention: memories/{agent_id}/{timestamp}.json
    */
   async storeMemory(entry: MemoryEntry): Promise<StoreResult> {
     const blobName = `memories/${entry.agent_id}/${entry.interaction.timestamp}.json`;
@@ -67,15 +88,15 @@ class ShelbyMemoryService {
     const blobData = Buffer.from(data);
 
     try {
-      // Upload to Shelby using the official SDK API
+      // Upload to Shelby — SDK uses "signer" not "account"
       await this.client.upload({
-        account: this.account,
+        signer: this.account,
         blobData,
         blobName,
-        // Expire in 30 days
         expirationMicros: (1000 * 60 * 60 * 24 * 30 + Date.now()) * 1000,
       });
 
+      console.log("✅ Shelby Upload Success:", blobName);
       return {
         success: true,
         blobName,
@@ -84,7 +105,6 @@ class ShelbyMemoryService {
       };
     } catch (error: any) {
       console.error("Shelby Upload Error:", error.message || error);
-      // If upload fails (e.g. no funds), fall back to simulation
       return {
         success: false,
         blobName,
@@ -95,8 +115,7 @@ class ShelbyMemoryService {
   }
 
   /**
-   * Retrieves a memory entry by account address and blob name.
-   * Uses shelbyClient.download() per official SDK docs.
+   * Retrieves a memory entry by blob name.
    */
   async getMemory(blobName: string): Promise<MemoryEntry | null> {
     try {
@@ -105,12 +124,24 @@ class ShelbyMemoryService {
         blobName,
       });
 
-      // Read the stream into a string
-      const chunks: Buffer[] = [];
-      for await (const chunk of blob.stream) {
-        chunks.push(Buffer.from(chunk));
+      // ShelbyBlob may have data/content directly
+      const blobAny = blob as any;
+      let text: string;
+
+      if (blobAny.stream) {
+        const chunks: Buffer[] = [];
+        for await (const chunk of blobAny.stream) {
+          chunks.push(Buffer.from(chunk));
+        }
+        text = Buffer.concat(chunks).toString('utf-8');
+      } else if (blobAny.data) {
+        text = typeof blobAny.data === 'string' ? blobAny.data : JSON.stringify(blobAny.data);
+      } else if (blobAny.content) {
+        text = typeof blobAny.content === 'string' ? blobAny.content : JSON.stringify(blobAny.content);
+      } else {
+        text = JSON.stringify(blobAny);
       }
-      const text = Buffer.concat(chunks).toString('utf-8');
+
       return JSON.parse(text);
     } catch (error: any) {
       console.error("Shelby Download Error:", error.message || error);
@@ -119,7 +150,7 @@ class ShelbyMemoryService {
   }
 
   /**
-   * Direct HTTP retrieval via Shelby RPC endpoint (alternative method).
+   * Direct HTTP retrieval via Shelby RPC endpoint.
    */
   getDirectUrl(blobName: string): string {
     const addr = this.getAccountAddress();
